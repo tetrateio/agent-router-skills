@@ -1,0 +1,9 @@
+{
+  "name": "agent-router",
+  "version": "0.1.0",
+  "description": "Use your company's Tetrate Agent Router Enterprise from the apps you build with Claude: route model calls through it, connect the app to the MCP tool servers your admin has made available in your project (it does not add new ones), point Claude Code at company models, see an app's usage and cost, and rotate its key.",
+  "author": {
+    "name": "Tetrate"
+  },
+  "license": "Apache-2.0"
+}

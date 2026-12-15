@@ -1,0 +1,16 @@
+{
+  "name": "agent-router",
+  "owner": {
+    "name": "Tetrate"
+  },
+  "metadata": {
+    "description": "Claude Code skills for Tetrate Agent Router Enterprise"
+  },
+  "plugins": [
+    {
+      "name": "agent-router",
+      "source": "./plugins/agent-router",
+      "description": "Use your company's Tetrate Agent Router Enterprise from the apps you build with Claude: route model calls through it, connect the app to the MCP tool servers your admin has made available in your project (it does not add new ones), point Claude Code at company models, see an app's usage and cost, and rotate its key."
+    }
+  ]
+}
