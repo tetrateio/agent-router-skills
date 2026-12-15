@@ -43,13 +43,15 @@ Skip this when the skill came installed as a plugin. Otherwise save this file as
 
 If `agentrouter.json` exists, read it: it has the address and the app's ids, and you can skip to the part the user wants once the helpers below are saved (sign in again only if there is no session or a call says `unauthenticated`).
 
-Otherwise ask the user for their company's Agent Router API address, for example `https://api.acme.example`. If they don't know it, it is the address their Agent Router admin gave them, and it usually starts with `api.`.
+Otherwise use the address the user gave when they asked, or ask for it: "What is your company's Agent Router address? The one you open in the browser is fine." It can be either of two:
 
-People often give the Developer Console address instead, the page they open in the browser, usually `https://router.<company domain>`. Then try `https://api.<company domain>`. The right address answers the first call of step 2 with an `authorization_url`; the Console answers with a web page.
+- the Developer Console address, the page they sign in to in the browser, usually `https://router.<company domain>`. This is the one most people know.
+- the API address, usually `https://api.<company domain>`. The calls in this file go to this one.
+
+Step 2 works out the API address from either.
 
 ```sh
 mkdir -p ~/.agentrouter && chmod 700 ~/.agentrouter
-AR="https://api.acme.example"   # the address the user gave
 ```
 
 Save the helpers below, also when the file is already there: it may be from an older version of this skill. Shell variables and functions are gone when a command ends, so **start every later command with `. ~/.agentrouter/ar.sh`, from the app's folder**. It loads the session, the app's settings and the calls used in the rest of this file. It holds no secrets itself.
@@ -57,12 +59,18 @@ Save the helpers below, also when the file is already there: it may be from an o
 ```sh
 cat > ~/.agentrouter/ar.sh <<'EOF'
 conf() { jq -r --arg k "$1" '.[$k] // empty' agentrouter.json; }
+AR=""; TOKEN=""; API=""
 if [ -f ~/.agentrouter/session.json ]; then
   AR=$(jq -r .base_url ~/.agentrouter/session.json); TOKEN=$(jq -r .session_token ~/.agentrouter/session.json)
 fi
 if [ -f agentrouter.json ]; then
-  ORG=$(conf organization); PROJECT=$(conf project); DP=$(conf data_plane); APP=$(conf app)
+  API=$(conf api); ORG=$(conf organization); PROJECT=$(conf project); DP=$(conf data_plane); APP=$(conf app)
   PROFILE_ID=$(conf profile_id); MCP_URL=$(conf mcp_url)
+fi
+# The app's own address wins. A session for another Agent Router is not used for this app.
+if [ -n "$API" ] && [ "$API" != "$AR" ]; then
+  [ -z "$AR" ] || echo "The saved session is for $AR, but this app uses $API: sign in again (step 2)." >&2
+  AR="$API"; TOKEN=""
 fi
 if [ -f .env ]; then APP_KEY=$(sed -n 's/^AGENTROUTER_API_KEY=//p' .env); fi
 
@@ -87,21 +95,31 @@ mcp_call() { mcp_post "$(jq -n --arg n "$1" --argjson a "$2" '{jsonrpc:"2.0",id:
 EOF
 ```
 
-If `~/.agentrouter/session.json` exists for this address, go to step 3.
+If `~/.agentrouter/session.json` exists and its `base_url` is the address the user gave, or the same address with `api.` as its first part, go to step 3.
 
 ### 2. Sign in
 
-Sign-in uses the company's own sign-in page in the browser. Set `AR` to the address again here. The sign-in waits for the user between commands, so what the last part needs is kept in a file.
+Sign-in uses the company's own sign-in page in the browser. The sign-in waits for the user between commands, so what the last part needs is kept in a file.
+
+Set `GIVEN` to the address the user gave, as `https://<host>` with no path, or to `api` from `agentrouter.json` when the app has one. The command tries that address, and if it is not the API, the same address with `api.` as its first part. The API answers with an `authorization_url`; the Developer Console answers with a web page.
 
 ```sh
-umask 077; rm -f ~/.agentrouter/callback
+GIVEN="https://router.acme.example"   # the address the user gave
+umask 077; rm -f ~/.agentrouter/callback ~/.agentrouter/login.json
 VERIFIER=$(openssl rand -base64 48 | tr -d '\n=+/' | cut -c1-64)
 CHALLENGE=$(printf %s "$VERIFIER" | openssl dgst -sha256 -binary | openssl base64 | tr '+/' '-_' | tr -d '=\n')
-LOGIN=$(curl -sS -X POST "$AR/v1/auth/login" -H 'Content-Type: application/json' \
-  -d "{\"issuer\":\"\",\"redirect_uri\":\"http://127.0.0.1:18888/cb\",\"code_challenge\":\"$CHALLENGE\",\"code_challenge_method\":\"S256\"}")
-echo "$LOGIN" | jq --arg b "$AR" --arg v "$VERIFIER" '{base_url:$b, state, code_verifier:$v}' > ~/.agentrouter/login.json
-echo "$LOGIN" | jq -r .authorization_url
+for AR in "$GIVEN" "$(printf %s "$GIVEN" | sed -E 's|^(https?://)[^./]+\.|\1api.|')"; do
+  LOGIN=$(curl -sS -m 20 -X POST "$AR/v1/auth/login" -H 'Content-Type: application/json' \
+    -d "{\"issuer\":\"\",\"redirect_uri\":\"http://127.0.0.1:18888/cb\",\"code_challenge\":\"$CHALLENGE\",\"code_challenge_method\":\"S256\"}")
+  if printf %s "$LOGIN" | jq -e .authorization_url >/dev/null 2>&1; then
+    printf %s "$LOGIN" | jq --arg b "$AR" --arg v "$VERIFIER" '{base_url:$b, state, code_verifier:$v}' > ~/.agentrouter/login.json
+    echo "API address: $AR"; printf %s "$LOGIN" | jq -r .authorization_url; break
+  fi
+done
+[ -f ~/.agentrouter/login.json ] || echo "No Agent Router API answered at $GIVEN or at its api. address."
 ```
+
+If no API answered, do not guess further: ask the user for the API address, which their Agent Router admin has, and run the command again with it. Otherwise tell the user which API address you are using.
 
 Before giving the user the link, start a one-time listener on `127.0.0.1:18888` that catches where the browser lands. Run it in the background. macOS has no `timeout` command, so don't wrap it in one.
 
@@ -269,15 +287,15 @@ ar tars.mcp.v1.MCPProfilesService/AddMCPProfileServer \
 
 For a server that needs a token (`requiresAuth` true, `requiresProfile` false): ask the user to put the token in an environment variable in their terminal, for example `export HF_TOKEN=...`, rather than pasting it into the chat. Then add it to the JSON above from that variable: `bearerToken` when the server's `authentication` mentions "Bearer", otherwise `apiToken`.
 
-For a server that signs in with OAuth (`requiresProfile` true, `oauthProvider` set, such as Slack), add it as above with no token. Add all the servers first, so the user connects them in one visit. Then ask: "Open the Agent Router Developer Console, go to MCP Profiles → `<app name>`, and press Connect on <service>." The Developer Console is the Agent Router page the user signs in to in the browser, usually `https://router.<company domain>`; ask if you are not sure. Then check:
+For a server that signs in with OAuth (`requiresProfile` true, `oauthProvider` set, such as Slack), add it as above with no token. Add all the servers first, so the user connects them in one visit. Then ask: "Open the Agent Router Developer Console, go to MCP Profiles → `<app name>`, and press **Authorize Access** on <service>." The Developer Console is the Agent Router page the user signs in to in the browser, usually `https://router.<company domain>`; ask if you are not sure. Then check:
 
 ```sh
 ar tars.mcp.v1.MCPProfilesService/GetMCPProfileServerCredentialStates "$(jq -n --arg o "$ORG" --arg p "$PROJECT" --arg id "$PROFILE_ID" '{customerId:$o, projectId:$p, profileId:$id}')"
 ```
 
-A `404` means the company's Agent Router is older than 0.17 and has no such check; go on to B4, where the tool call shows whether the connection took. A server missing from the list, or showing `MCP_SERVER_CREDENTIAL_STATE_AUTHORIZED`, is ready. `..._NOT_AUTHORIZED`, `..._EXPIRED` or `..._REAUTHORIZE` means the user presses Connect (again). `..._NO_OAUTH_APP` means the admin has not set up sign-in for that service in this project.
+A `404` means the company's Agent Router is older than 0.17 and has no such check; go on to B4, where the tool call shows whether the connection took. A server missing from the list, or showing `MCP_SERVER_CREDENTIAL_STATE_AUTHORIZED`, is ready. `..._NOT_AUTHORIZED`, `..._EXPIRED` or `..._REAUTHORIZE` means the user presses **Authorize Access**, or **Re-authorize Access** when the service was connected before. `..._NO_OAUTH_APP` means the admin has not set up sign-in for that service in this project.
 
-The sign-in belongs to the person and the service, not to one profile: a service they connected before may need no Connect here, and connecting again replaces the sign-in for all their profiles.
+The sign-in belongs to the person and the service, not to one profile: a service they connected before may need no new sign-in here, and authorizing again replaces the sign-in for all their profiles.
 
 Tell the user plainly, before they connect: **the app will act on Slack (or that service) as the person who connected it.** Everyone who can open the app sees what that person can see, and posts or changes things under their name. If other people will use the app, it needs its own login, and the user should decide whether that is acceptable.
 
@@ -389,7 +407,7 @@ Ask the user how long the old key should keep working (`disableAfter`): long eno
 | `no route for POST …` | That call is not on this Agent Router version | Say so; skip that step |
 | `server is not allowed for this project` | The admin has not added this tool to the project | Ask the admin (Admin Console → Projects → MCP Servers) |
 | `permission_denied` | The user may not do this in this project | Show the message; ask which project they meant |
-| A call answers with a web page | That is the Developer Console, not the API | Use the API address (step 1) |
+| A call answers with a web page | That is the Developer Console, not the API | Run step 2 with that address: it finds the API address |
 | `401` from the data plane | The key is not an Agent Router key, or was revoked or disabled | Use the Client key from step 4 |
 | `404` `fault filter abort` | That host does not serve this data plane | Use the address from step 3 |
 | A model call fails while the model is listed | The provider behind it is not working | Pick another model; tell the admin |
@@ -403,10 +421,10 @@ Find the first of these that fails: the profile is `active` → `mcp_start` → 
 | Profile stays `pending` | No data plane has picked it up yet | Wait up to 3 minutes; then ask the admin |
 | Profile `error` | The data plane refused it | Show `errorMessage` |
 | `403` "you do not own this MCP profile" | The key belongs to someone other than the profile's owner | Make the Client as the same person who made the profile |
-| `500` `failed to create MCP session to any backend` | Agent Router could not connect to any server on the profile, often because an OAuth service is not connected yet | The user presses Connect on each OAuth service (B3); then try again |
+| `500` `failed to create MCP session to any backend` | Agent Router could not connect to any server on the profile, often because an OAuth service is not connected yet | The user presses **Authorize Access** on each OAuth service (B3); then try again |
 | One server's tools are missing from the list, the others are there | Agent Router could not connect to that server and left it out, or it was only just added | Wait a minute and start a new session; then check that service's connection (B3) |
 | `invalid tool name` | The server prefix is missing, or the tool is not on the profile | Use the full name from `mcp_tools` |
-| The tool says a token or sign-in is missing, such as "No user API token provided" | The service is not connected | The user presses Connect (B3) |
+| The tool says a token or sign-in is missing, such as "No user API token provided" | The service is not connected | The user presses **Authorize Access** (B3) |
 | The same, but the Console shows Authorized | A sign-in is stored, but not one this tool can use: it has expired, or the service was never asked for the permission the tool needs | The user presses **Re-authorize Access** on that service, once. If the error stays the same, pressing it again will not help: the admin has to add the missing permission to that service's OAuth client in Agent Router, and then the user re-authorizes. For Slack, the `slack_user_*` tools need user scopes there, not only bot scopes |
 
 When it has to go to the admin, write the message for the user to send: the profile's name and id, the project, the full tool name, the exact error, the time of the call in UTC, and what does work. No keys or tokens.

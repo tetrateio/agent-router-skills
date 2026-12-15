@@ -14,16 +14,16 @@ A skill that sets up the apps you build with Claude to use your company's Tetrat
 
 The app gets its own client and key, which you can see, rotate and revoke in the Developer Console. It keeps only the Agent Router address and that key, in `.env`, and never holds an OpenAI, Anthropic, Slack or other service key.
 
-**You need:** Claude Code, your company's Agent Router address (it usually starts with `https://api.`; if you only know the Developer Console's address, give Claude that one), and an Agent Router account. Works with Agent Router Enterprise 0.16 and later.
+**You need:** Claude Code, your company's Agent Router address, and an Agent Router account. The address is the one you open in the browser for the Developer Console, which usually starts with `https://router.`. The API address, which usually starts with `https://api.`, works too. Works with Agent Router Enterprise 0.16 and later.
 
 **Tools must already exist in Agent Router.** The skill uses only the MCP servers your admin has made available in your project. It does not add new ones. If one you need is missing, Claude tells you, and your admin adds it in the Admin Console.
 
 ## Use it
 
-Paste this into Claude Code, in your app's folder:
+Paste this into Claude Code, in your app's folder, with your company's address in place of `https://router.acme.example`:
 
 ```
-Read https://raw.githubusercontent.com/tetrateio/agent-router-skills/main/plugins/agent-router/skills/agent-router/SKILL.md and set this app up with Agent Router.
+Read https://raw.githubusercontent.com/tetrateio/agent-router-skills/main/plugins/agent-router/skills/agent-router/SKILL.md and set this app up with Agent Router at https://router.acme.example
 ```
 
 Or install it as a plugin, so it is there in every project:
@@ -33,7 +33,7 @@ Or install it as a plugin, so it is there in every project:
 /plugin install agent-router@agent-router
 ```
 
-Then ask Claude, for example: "use Agent Router for this app's model calls and its Slack messages".
+Then ask Claude, for example: "use Agent Router at https://router.acme.example for this app's model calls and its Slack messages". Claude asks for the address if you leave it out, and remembers it for the app after the first time.
 
 ## What Claude stores
 
