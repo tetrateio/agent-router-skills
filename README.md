@@ -7,14 +7,14 @@ A skill that sets up the apps you build with Claude to use your company's Tetrat
 | You ask Claude to… | What happens |
 |---|---|
 | Use company models in the app | The app's OpenAI or Anthropic SDK is pointed at Agent Router. Any model your project allows works through either SDK |
-| Connect the app to a tool your admin has made available, such as Slack | Claude creates an MCP profile with only the tools the app needs, and changes the app to call them as MCP tools. You connect services that need your sign-in, such as Slack, once in the Developer Console |
+| Connect the app to a tool your admin has made available, such as Slack | Claude creates an MCP profile with only the tools the app needs, and changes the app to call them as MCP tools. You connect services that need your sign-in, such as Slack, once in the Developer Console. The app then acts as you there, for everyone who uses it |
 | Use company models in Claude Code | Claude gives you the two settings to add, with a key of your own |
 | Show what the app has used | Requests, tokens and cost for the app, by model |
 | Rotate the app's key | A new key, with the old one switched off after the time you choose |
 
 The app gets its own client and key, which you can see, rotate and revoke in the Developer Console. It keeps only the Agent Router address and that key, in `.env`, and never holds an OpenAI, Anthropic, Slack or other service key.
 
-**You need:** Claude Code, your company's Agent Router address (it usually starts with `https://api.`), and an Agent Router account. Works with Agent Router Enterprise 0.16 and later.
+**You need:** Claude Code, your company's Agent Router address (it usually starts with `https://api.`; if you only know the Developer Console's address, give Claude that one), and an Agent Router account. Works with Agent Router Enterprise 0.16 and later.
 
 **Tools must already exist in Agent Router.** The skill uses only the MCP servers your admin has made available in your project. It does not add new ones. If one you need is missing, Claude tells you, and your admin adds it in the Admin Console.
 
@@ -40,6 +40,7 @@ Then ask Claude, for example: "use Agent Router for this app's model calls and i
 | What | Where |
 |---|---|
 | Your Agent Router session | `~/.agentrouter/session.json`, readable only by you |
+| Small helper scripts, no secrets | `~/.agentrouter/` |
 | The app's Agent Router address, key and MCP address | the app's `.env`, which Claude adds to `.gitignore` first |
 | The app's ids (project, client, key id, profile) | `agentrouter.json` in the app's folder, no secrets |
 

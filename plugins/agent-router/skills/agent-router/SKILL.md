@@ -21,7 +21,7 @@ Do **Setup** once per app, then the part the user asked for:
 | To see what the app has used and cost | D. Usage |
 | A new key for the app, or to stop the old one | E. Rotate the key |
 
-If they say "set this app up with Agent Router", read the app's code and do A and B for what it uses.
+If they say "set this app up with Agent Router", read the app's code and do A and B for what it uses. If the folder is empty or holds several projects, ask which app they mean and what it should do before you create anything: each app gets its own key, `.env` and `agentrouter.json`, in its own folder.
 
 ## If you were given this file as a link
 
@@ -30,7 +30,7 @@ Skip this when the skill came installed as a plugin. Otherwise save this file as
 ## Rules
 
 - **Never print, log or commit a secret**: the session token, the app's key, any tool token. Keep them in shell variables or the files named below, and refer to them by name.
-- The session lives in `~/.agentrouter/session.json` (mode 0600), outside the project.
+- The session lives in `~/.agentrouter/session.json` (mode 0600), outside the project. Other Agent Router tools use that folder too: leave files you did not make alone.
 - The app's key goes in the project's `.env`. Before writing it, make sure `.env` is in `.gitignore`.
 - The app's non-secret settings (ids and addresses) go in `agentrouter.json` at the project root, so later sessions can find them. It may be committed.
 - Change only what you create for this app. Never edit or delete the user's other profiles, clients or keys.
@@ -41,31 +41,65 @@ Skip this when the skill came installed as a plugin. Otherwise save this file as
 
 ### 1. Agent Router address
 
-If `agentrouter.json` exists, read it: it has the address and the app's ids, and you can skip to the part the user wants (sign in again only if a call says `unauthenticated`).
+If `agentrouter.json` exists, read it: it has the address and the app's ids, and you can skip to the part the user wants once the helpers below are saved (sign in again only if there is no session or a call says `unauthenticated`).
 
 Otherwise ask the user for their company's Agent Router API address, for example `https://api.acme.example`. If they don't know it, it is the address their Agent Router admin gave them, and it usually starts with `api.`.
+
+People often give the Developer Console address instead, the page they open in the browser, usually `https://router.<company domain>`. Then try `https://api.<company domain>`. The right address answers the first call of step 2 with an `authorization_url`; the Console answers with a web page.
 
 ```sh
 mkdir -p ~/.agentrouter && chmod 700 ~/.agentrouter
 AR="https://api.acme.example"   # the address the user gave
 ```
 
-If `~/.agentrouter/session.json` exists for this address, load it and go to step 3:
+Save the helpers below, also when the file is already there: it may be from an older version of this skill. Shell variables and functions are gone when a command ends, so **start every later command with `. ~/.agentrouter/ar.sh`, from the app's folder**. It loads the session, the app's settings and the calls used in the rest of this file. It holds no secrets itself.
 
 ```sh
-AR=$(jq -r .base_url ~/.agentrouter/session.json)
-TOKEN=$(jq -r .session_token ~/.agentrouter/session.json)
+cat > ~/.agentrouter/ar.sh <<'EOF'
+conf() { jq -r --arg k "$1" '.[$k] // empty' agentrouter.json; }
+if [ -f ~/.agentrouter/session.json ]; then
+  AR=$(jq -r .base_url ~/.agentrouter/session.json); TOKEN=$(jq -r .session_token ~/.agentrouter/session.json)
+fi
+if [ -f agentrouter.json ]; then
+  ORG=$(conf organization); PROJECT=$(conf project); DP=$(conf data_plane); APP=$(conf app)
+  PROFILE_ID=$(conf profile_id); MCP_URL=$(conf mcp_url)
+fi
+if [ -f .env ]; then APP_KEY=$(sed -n 's/^AGENTROUTER_API_KEY=//p' .env); fi
+
+# Management call: ar <service>/<method> [json]. Agent Router fills in the organization, project and user from the session.
+ar() { body="$2"; [ -n "$body" ] || body='{}'; curl -sS -X POST "$AR/$1" -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d "$body"; }
+
+# MCP calls to the app's profile. They print the raw answer, without the event lines around it.
+mcp_post() {
+  curl -sS -m 60 "$MCP_URL" -D ~/.agentrouter/mcp-headers -H "Authorization: Bearer $APP_KEY" -H "Mcp-Session-Id: $SID" \
+    -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' -d "$1" \
+    | sed -E '/^(event|id|retry):/d; /^:/d; s/^data: ?//; /^[[:space:]]*$/d'
+}
+mcp_start() {
+  SID=""
+  mcp_post '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"agent-router-skill","version":"0"}}}'
+  SID=$(tr -d '\r' < ~/.agentrouter/mcp-headers | sed -nE 's/^[Mm][Cc][Pp]-[Ss]ession-[Ii][Dd]: *//p')
+  if [ -z "$SID" ]; then printf '\ninitialize failed: %s\n' "$(head -1 ~/.agentrouter/mcp-headers)"; return 1; fi
+  mcp_post '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+}
+mcp_tools() { mcp_post '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'; }
+mcp_call() { mcp_post "$(jq -n --arg n "$1" --argjson a "$2" '{jsonrpc:"2.0",id:3,method:"tools/call",params:{name:$n,arguments:$a}}')"; }
+EOF
 ```
+
+If `~/.agentrouter/session.json` exists for this address, go to step 3.
 
 ### 2. Sign in
 
-Sign-in uses the company's own sign-in page in the browser.
+Sign-in uses the company's own sign-in page in the browser. Set `AR` to the address again here. The sign-in waits for the user between commands, so what the last part needs is kept in a file.
 
 ```sh
+umask 077; rm -f ~/.agentrouter/callback
 VERIFIER=$(openssl rand -base64 48 | tr -d '\n=+/' | cut -c1-64)
 CHALLENGE=$(printf %s "$VERIFIER" | openssl dgst -sha256 -binary | openssl base64 | tr '+/' '-_' | tr -d '=\n')
 LOGIN=$(curl -sS -X POST "$AR/v1/auth/login" -H 'Content-Type: application/json' \
   -d "{\"issuer\":\"\",\"redirect_uri\":\"http://127.0.0.1:18888/cb\",\"code_challenge\":\"$CHALLENGE\",\"code_challenge_method\":\"S256\"}")
+echo "$LOGIN" | jq --arg b "$AR" --arg v "$VERIFIER" '{base_url:$b, state, code_verifier:$v}' > ~/.agentrouter/login.json
 echo "$LOGIN" | jq -r .authorization_url
 ```
 
@@ -86,28 +120,39 @@ class H(http.server.BaseHTTPRequestHandler):
 s = http.server.HTTPServer(("127.0.0.1", 18888), H)
 while not os.path.exists(out): s.handle_request()
 EOF
-rm -f ~/.agentrouter/callback; python3 -I ~/.agentrouter/cb.py ~/.agentrouter/callback &
+python3 -I ~/.agentrouter/cb.py ~/.agentrouter/callback &
 ```
 
-Give the user the link. Tell them to open it and sign in as usual, and to come back and tell you when the page says "Signed in".
+Give the user the link. Tell them to open it on this computer and sign in as usual, and to come back and tell you when the page says "Signed in". The link works for five minutes; after that, start step 2 again.
 
-If `python3` is missing or the port is taken, skip the listener. The browser will then show "127.0.0.1 refused to connect", which is expected. Ask the user to copy **the address from the address bar** (it starts with `http://127.0.0.1:18888/cb?code=`), not the text on the page, and paste it here.
+If `python3` is missing or the port is taken, skip the listener. The browser will then show "127.0.0.1 refused to connect", which is expected. Ask the user to copy **the address from the address bar** (it starts with `http://127.0.0.1:18888/cb?code=`), not the text on the page, and paste it here. Save it in `~/.agentrouter/callback`.
 
-Take `code` and `state` from `~/.agentrouter/callback` or the pasted address (URL-decode them), then delete the callback file. Check that `state` matches `$(echo "$LOGIN" | jq -r .state)`; if not, start step 2 again.
+This checks that the answer belongs to this sign-in, then saves the session:
 
 ```sh
-TOKEN=$(curl -sS -X POST "$AR/v1/auth/callback" -H 'Content-Type: application/json' \
-  -d "{\"code\":\"$CODE\",\"state\":\"$STATE\",\"code_verifier\":\"$VERIFIER\"}" | jq -r .session_token)
-umask 077; jq -n --arg b "$AR" --arg t "$TOKEN" '{base_url:$b, session_token:$t}' > ~/.agentrouter/session.json
+umask 077
+cat > ~/.agentrouter/exchange.py <<'EOF'
+import json, sys, urllib.parse as u
+d = sys.argv[1]
+login = json.load(open(d + "/login.json"))
+q = {k: v[0] for k, v in u.parse_qs(u.urlparse(open(d + "/callback").read().strip()).query).items()}
+if "code" not in q: sys.exit("sign-in failed: " + q.get("error_description", q.get("error", "no code in the address")))
+if q.get("state") != login["state"]: sys.exit("this answer is from another sign-in: start step 2 again")
+json.dump({"code": q["code"], "state": q["state"], "code_verifier": login["code_verifier"]}, sys.stdout)
+EOF
+if BODY=$(python3 -I ~/.agentrouter/exchange.py ~/.agentrouter); then
+  AR=$(jq -r .base_url ~/.agentrouter/login.json)
+  SIGNED=$(printf %s "$BODY" | curl -sS -X POST "$AR/v1/auth/callback" -H 'Content-Type: application/json' -d @-)
+  TOKEN=$(printf %s "$SIGNED" | jq -r '.session_token // empty')
+  if [ -n "$TOKEN" ]; then
+    jq -n --arg b "$AR" --arg t "$TOKEN" '{base_url:$b, session_token:$t}' > ~/.agentrouter/session.json
+    rm -f ~/.agentrouter/login.json; echo "signed in"
+  else printf %s "$SIGNED" | jq '{code, message}'; fi
+fi
+rm -f ~/.agentrouter/callback
 ```
 
-If `TOKEN` is empty or `null`, show the user the error text from the response, not the token, and stop.
-
-Calls below use this helper. Agent Router fills in the user's organization, project and user from the session.
-
-```sh
-ar() { body="$2"; [ -n "$body" ] || body='{}'; curl -sS -X POST "$AR/$1" -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d "$body"; }
-```
+If it does not say "signed in", show the user the error. When the address was pasted wrongly, ask for it again; otherwise start step 2 again.
 
 An answer with `"code":"unauthenticated"` means the session has expired: do step 2 again.
 
@@ -118,7 +163,7 @@ ar tars.identity.v1.MeService/GetMe | jq '{organization: .identity.customerId, e
 ar tars.inference.v1.InferenceIngressService/ListDataplaneURLs | jq '[.dataplanes[] | {projectId, address: (.addresses[0].address // .url)}]'
 ```
 
-Tell the user who they are signed in as. The second call lists the projects they can use, with the data plane address of each. If there is more than one project, ask which one the app belongs to. Otherwise use the one there is. Then set:
+Tell the user who they are signed in as. If it is not the account they expect, stop and sign in again. The second call lists the projects they can use, with the data plane address of each. If there is more than one project, ask which one the app belongs to. Otherwise use the one there is. Then set these, in the same command as step 4, which saves them in `agentrouter.json`:
 
 ```sh
 ORG=$(ar tars.identity.v1.MeService/GetMe | jq -r .identity.customerId)
@@ -140,16 +185,17 @@ if grep -q '^AGENTROUTER_API_KEY=' .env 2>/dev/null; then
 else
   CLIENT=$(ar tars.clients.v1.ClientsService/CreateClientWithKey \
     "$(jq -n --arg o "$ORG" --arg p "$PROJECT" --arg t "$APP" '{customerId:$o, projectId:$p, title:$t}')")
-  APP_KEY=$(echo "$CLIENT" | jq -r .apiKeyOnce)
+  APP_KEY=$(echo "$CLIENT" | jq -r '.apiKeyOnce // empty')
+  if [ -z "$APP_KEY" ]; then echo "$CLIENT" | jq '{code, message}'; exit 1; fi
   grep -qxF '.env' .gitignore 2>/dev/null || echo '.env' >> .gitignore
-  umask 077; printf 'AGENTROUTER_BASE_URL=%s\nAGENTROUTER_API_KEY=%s\n' "$DP" "$APP_KEY" >> .env
+  ( umask 077; printf 'AGENTROUTER_BASE_URL=%s\nAGENTROUTER_API_KEY=%s\n' "$DP" "$APP_KEY" >> .env )
   jq -n --arg ar "$AR" --arg o "$ORG" --arg p "$PROJECT" --arg dp "$DP" --arg app "$APP" \
     --arg c "$(echo "$CLIENT" | jq -r .clientId)" --arg k "$(echo "$CLIENT" | jq -r .keyId)" \
     '{api:$ar, organization:$o, project:$p, data_plane:$dp, app:$app, client_id:$c, key_id:$k}' > agentrouter.json
 fi
 ```
 
-The key is shown only once (`apiKeyOnce`), which is why it goes into `.env` at once. Quick check that it works:
+The key is shown only once (`apiKeyOnce`), which is why it goes into `.env` at once. `client_id` and `key_id` are the same for a new Client; they differ after the key is rotated. Quick check that it works:
 
 ```sh
 curl -sS -o /dev/null -w '%{http_code}\n' "$DP/v1/models" -H "Authorization: Bearer $APP_KEY"   # 200
@@ -205,7 +251,8 @@ if [ -z "$PROFILE" ]; then
   PROFILE=$(ar tars.mcp.v1.MCPProfilesService/CreateMCPProfile \
     "$(jq -n --arg o "$ORG" --arg p "$PROJECT" --arg n "$APP" --arg k "$(openssl rand -hex 32)" '{customerId:$o, projectId:$p, name:$n, description:"Tools for the \($n) app", securityPolicyType:"api_key", securityPolicyValue:({apiKey:$k}|tojson)}')")
 fi
-PROFILE_ID=$(echo "$PROFILE" | jq -r .id)
+PROFILE_ID=$(echo "$PROFILE" | jq -r '.id // empty')
+if [ -z "$PROFILE_ID" ]; then echo "$PROFILE" | jq '{code, message}'; exit 1; fi
 jq --arg id "$PROFILE_ID" '.profile_id=$id' agentrouter.json > agentrouter.json.tmp && mv agentrouter.json.tmp agentrouter.json
 ```
 
@@ -222,7 +269,7 @@ ar tars.mcp.v1.MCPProfilesService/AddMCPProfileServer \
 
 For a server that needs a token (`requiresAuth` true, `requiresProfile` false): ask the user to put the token in an environment variable in their terminal, for example `export HF_TOKEN=...`, rather than pasting it into the chat. Then add it to the JSON above from that variable: `bearerToken` when the server's `authentication` mentions "Bearer", otherwise `apiToken`.
 
-For a server that signs in with OAuth (`requiresProfile` true, `oauthProvider` set, such as Slack), add it as above with no token. Then ask the user to connect it once in the browser: "Open the Agent Router Developer Console, go to MCP Profiles → `<app name>`, and press Connect on <service>." The Developer Console is the Agent Router page the user signs in to in the browser, usually `https://router.<company domain>`; ask if you are not sure. Then check:
+For a server that signs in with OAuth (`requiresProfile` true, `oauthProvider` set, such as Slack), add it as above with no token. Add all the servers first, so the user connects them in one visit. Then ask: "Open the Agent Router Developer Console, go to MCP Profiles → `<app name>`, and press Connect on <service>." The Developer Console is the Agent Router page the user signs in to in the browser, usually `https://router.<company domain>`; ask if you are not sure. Then check:
 
 ```sh
 ar tars.mcp.v1.MCPProfilesService/GetMCPProfileServerCredentialStates "$(jq -n --arg o "$ORG" --arg p "$PROJECT" --arg id "$PROFILE_ID" '{customerId:$o, projectId:$p, profileId:$id}')"
@@ -230,56 +277,63 @@ ar tars.mcp.v1.MCPProfilesService/GetMCPProfileServerCredentialStates "$(jq -n -
 
 A `404` means the company's Agent Router is older than 0.17 and has no such check; go on to B4, where the tool call shows whether the connection took. A server missing from the list, or showing `MCP_SERVER_CREDENTIAL_STATE_AUTHORIZED`, is ready. `..._NOT_AUTHORIZED`, `..._EXPIRED` or `..._REAUTHORIZE` means the user presses Connect (again). `..._NO_OAUTH_APP` means the admin has not set up sign-in for that service in this project.
 
-Tell the user plainly: **the app will act on Slack (or that service) as the person who connected it.**
+The sign-in belongs to the person and the service, not to one profile: a service they connected before may need no Connect here, and connecting again replaces the sign-in for all their profiles.
+
+Tell the user plainly, before they connect: **the app will act on Slack (or that service) as the person who connected it.** Everyone who can open the app sees what that person can see, and posts or changes things under their name. If other people will use the app, it needs its own login, and the user should decide whether that is acceptable.
 
 ### B4. Wait for the profile, and test it
 
 ```sh
-P=$(ar tars.mcp.v1.MCPProfilesService/GetMCPProfile "$(jq -n --arg o "$ORG" --arg p "$PROJECT" --arg id "$PROFILE_ID" '{customerId:$o, projectId:$p, profileId:$id}')")
-echo "$P" | jq '{status, errorMessage, servers: [.servers[]? | {serverId, status, enabledTools}]}'
-MCP_URL="$DP$(echo "$P" | jq -r .url)"
+for i in 1 2 3 4 5 6 7 8 9; do
+  P=$(ar tars.mcp.v1.MCPProfilesService/GetMCPProfile "$(jq -n --arg o "$ORG" --arg p "$PROJECT" --arg id "$PROFILE_ID" '{customerId:$o, projectId:$p, profileId:$id}')")
+  STATUS=$(echo "$P" | jq -r .status); [ "$STATUS" = pending ] || break; sleep 10
+done
+echo "$P" | jq '{code, message, status, errorMessage, servers: [.servers[]? | {serverId, status, enabledTools}]}'
+if [ "$STATUS" = active ]; then
+  MCP_URL="$DP$(echo "$P" | jq -r .url)"
+  jq --arg u "$MCP_URL" '.mcp_url=$u' agentrouter.json > agentrouter.json.tmp && mv agentrouter.json.tmp agentrouter.json
+  grep -q '^AGENTROUTER_MCP_URL=' .env || printf 'AGENTROUTER_MCP_URL=%s\n' "$MCP_URL" >> .env
+fi
 ```
 
-Repeat every 10 seconds, for up to 3 minutes, until `status` is `active`. The MCP address is the data plane address from step 3 plus the profile's `url` path. Use that rather than the profile's `endpoints`, which on some installations name a host that does not serve traffic.
+If it is still `pending`, run it once more. Adding a server later puts the profile back to `pending`, so wait again then. The MCP address is the data plane address from step 3 plus the profile's `url` path. Use that rather than the profile's `endpoints`, which on some installations name a host that does not serve traffic.
+
+Once it is `active`, start a session and list the tools:
 
 ```sh
-H=(-H "Authorization: Bearer $APP_KEY" -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream')
-curl -sS "$MCP_URL" "${H[@]}" -D /tmp/ar-mcp-headers \
-  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"agent-router-skill","version":"0"}}}'
-SID=$(grep -i '^mcp-session-id:' /tmp/ar-mcp-headers | cut -d' ' -f2 | tr -d '\r'); rm -f /tmp/ar-mcp-headers
-curl -sS "$MCP_URL" "${H[@]}" -H "Mcp-Session-Id: $SID" -d '{"jsonrpc":"2.0","method":"notifications/initialized"}'
-curl -sS "$MCP_URL" "${H[@]}" -H "Mcp-Session-Id: $SID" -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+. ~/.agentrouter/ar.sh; mcp_start && mcp_tools
 ```
 
-An answer is either plain JSON or `event:`/`data:` lines; for the second, read the JSON after `data:`. `notifications/initialized` answers `202` with no body.
+Read the raw answer before you filter it with `jq`: Agent Router's own errors are often plain text, not JSON, and a filter hides them. If `mcp_start` fails, fix that first (see "When a tool fails"); nothing after it can work.
 
-Tool names come back prefixed with the server id and two underscores: Slack's `slack_user_list_channels` is `slack__slack_user_list_channels`. Call that prefixed name. A tool the server no longer offers is left out of the list without warning.
+Tool names come back prefixed with the server id and two underscores: Slack's `slack_user_list_channels` is `slack__slack_user_list_channels`. Call that prefixed name. Check that every server you added has tools in the list. A server that Agent Router could not connect to is left out without an error, and so is a tool the server no longer offers.
 
-Call one harmless read tool per server, filling in the arguments its `inputSchema` requires:
+**A list of tools does not prove that a service is connected**, and neither do "Authorized" or a passing Test Connection in the Developer Console: many servers list their tools without checking the sign-in. Only a real call does. Call one harmless read tool per server, filling in the arguments its `inputSchema` requires:
 
 ```sh
-curl -sS "$MCP_URL" "${H[@]}" -H "Mcp-Session-Id: $SID" \
-  -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"slack__slack_user_list_channels","arguments":{"limit":3}}}'
+. ~/.agentrouter/ar.sh; mcp_start >/dev/null && mcp_call slack__slack_user_list_channels '{"limit":3}'
 ```
 
-A tool can fail inside a `200` answer: read `result.isError` and the text. Text such as "No user API token provided" means the user has not connected that service yet (B3).
+Do this for each read tool the app will use, before writing its code, and look at the real answer:
+
+- **Failure can hide in a `200` answer.** Read `result.isError`, then the text: some servers answer `Error: …` with `isError` false, and some services report a refusal in their own body, such as `"ok": false` or an `error` field.
+- **Lists come in pages.** See how the service marks the next page, and have the app read to the last one or say that the list is cut.
+
+Do not test a tool that sends or changes something without asking: it acts as the user. Check the app's handling with made-up answers, and let the user do the first real one.
 
 ### B5. Point the app at the profile
 
-```sh
-printf 'AGENTROUTER_MCP_URL=%s\n' "$MCP_URL" >> .env
-jq --arg u "$MCP_URL" '.mcp_url=$u' agentrouter.json > agentrouter.json.tmp && mv agentrouter.json.tmp agentrouter.json
-```
-
-Then change the app's code. Where it calls a service's API directly (for example the Slack Web API with a bot token), have it call the same action as an MCP tool:
+The address is in `.env` from B4. Change the app's code: where it calls a service's API directly (for example the Slack Web API with a bot token), have it call the same action as an MCP tool:
 
 - Use the official MCP client library for the app's language, with the streamable HTTP transport, connecting to `AGENTROUTER_MCP_URL`, with the header `Authorization: Bearer ${AGENTROUTER_API_KEY}`.
 - Check which version of the library gets installed before writing the code, because the Python one changed between major versions:
   - `mcp` 2.x: build an `httpx2.AsyncClient(headers=…)` and pass it as `streamable_http_client(url, http_client=client)`, which yields `(read, write)`. A tool result's error flag is `result.is_error`.
   - `mcp` 1.x: `streamablehttp_client(url, headers=…)` yields `(read, write, _)`, and the flag is `result.isError`.
   - Pin the major version in the app's dependencies.
+  - In 2.x one answer may be at most 1 MiB unless you pass `max_sse_event_size`. Errors raised inside the client can arrive wrapped in an `ExceptionGroup`: unwrap it to show the real cause.
+- Open one session for all the calls of a page or job, not one per call.
 - Call each tool by its full name from `tools/list` with `tools/call`, filling in the arguments its input schema requires.
-- Treat a tool as failed when its error flag is set **or** its text starts with `Error:`, and show the message to the person rather than a stack trace.
+- Treat a tool as failed when its error flag is set, its text starts with `Error:`, **or** the service's own body says so (B4). Show the message to the person rather than a stack trace, and never report something as sent or saved unless the answer confirms it.
 - Remove the service's own token (such as `SLACK_BOT_TOKEN`) from the app's settings once nothing uses it.
 
 If the user wants Claude itself to use these tools while they build, offer:
@@ -335,10 +389,24 @@ Ask the user how long the old key should keep working (`disableAfter`): long eno
 | `no route for POST …` | That call is not on this Agent Router version | Say so; skip that step |
 | `server is not allowed for this project` | The admin has not added this tool to the project | Ask the admin (Admin Console → Projects → MCP Servers) |
 | `permission_denied` | The user may not do this in this project | Show the message; ask which project they meant |
-| Profile stays `pending` | No data plane has picked it up yet | Wait up to 3 minutes; then ask the admin |
-| Profile `error` | The data plane refused it | Show `errorMessage` |
+| A call answers with a web page | That is the Developer Console, not the API | Use the API address (step 1) |
 | `401` from the data plane | The key is not an Agent Router key, or was revoked or disabled | Use the Client key from step 4 |
-| `403` "you do not own this MCP profile" | The key belongs to someone other than the profile's owner | Make the Client as the same person who made the profile |
 | `404` `fault filter abort` | That host does not serve this data plane | Use the address from step 3 |
 | A model call fails while the model is listed | The provider behind it is not working | Pick another model; tell the admin |
-| Tool answers "No user API token provided" | The OAuth service is not connected | The user presses Connect in the Developer Console (B3) |
+
+### When a tool fails
+
+Find the first of these that fails: the profile is `active` → `mcp_start` → every server has tools in `mcp_tools` → a read call. Try another server on the same profile too. If that one works, the key, the address and the profile are fine, and the problem is the one service.
+
+| What you see | What it means | What to do |
+|---|---|---|
+| Profile stays `pending` | No data plane has picked it up yet | Wait up to 3 minutes; then ask the admin |
+| Profile `error` | The data plane refused it | Show `errorMessage` |
+| `403` "you do not own this MCP profile" | The key belongs to someone other than the profile's owner | Make the Client as the same person who made the profile |
+| `500` `failed to create MCP session to any backend` | Agent Router could not connect to any server on the profile, often because an OAuth service is not connected yet | The user presses Connect on each OAuth service (B3); then try again |
+| One server's tools are missing from the list, the others are there | Agent Router could not connect to that server and left it out, or it was only just added | Wait a minute and start a new session; then check that service's connection (B3) |
+| `invalid tool name` | The server prefix is missing, or the tool is not on the profile | Use the full name from `mcp_tools` |
+| The tool says a token or sign-in is missing, such as "No user API token provided" | The service is not connected | The user presses Connect (B3) |
+| The same, but the Console shows Authorized | A sign-in is stored, but not one this tool can use: it has expired, or the service was never asked for the permission the tool needs | The user presses **Re-authorize Access** on that service, once. If the error stays the same, pressing it again will not help: the admin has to add the missing permission to that service's OAuth client in Agent Router, and then the user re-authorizes. For Slack, the `slack_user_*` tools need user scopes there, not only bot scopes |
+
+When it has to go to the admin, write the message for the user to send: the profile's name and id, the project, the full tool name, the exact error, the time of the call in UTC, and what does work. No keys or tokens.
